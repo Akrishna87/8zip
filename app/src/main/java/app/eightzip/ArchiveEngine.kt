@@ -18,9 +18,10 @@ import org.apache.commons.compress.archivers.tar.TarArchiveEntry
 import org.apache.commons.compress.archivers.tar.TarArchiveInputStream
 import org.apache.commons.compress.archivers.tar.TarArchiveOutputStream
 import org.apache.commons.compress.archivers.zip.ZipArchiveEntry
-import org.apache.commons.compress.archivers.zip.ZipArchiveInputStream
 import org.apache.commons.compress.archivers.zip.ZipArchiveOutputStream
+import org.apache.commons.compress.archivers.zip.ZipFile as CommonsZipFile
 import java.util.zip.CRC32
+import java.util.zip.CheckedInputStream
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.File
@@ -73,6 +74,7 @@ interface Rar5Reader {
 object ArchiveEngine {
 
     @Volatile var rar5Reader: Rar5Reader? = null
+    private const val TMP_PREFIX = ".8zip-tmp-"
     private const val RAR5_UNSUPPORTED = "RAR5 archives aren't supported on this device"
 
     fun isRar5(f: File): Boolean = runCatching {
@@ -138,8 +140,10 @@ object ArchiveEngine {
     fun list(archive: File): List<EntryInfo> {
         val out = mutableListOf<EntryInfo>()
         when (Format.detect(archive) ?: throw IOException("Unsupported archive type")) {
-            Format.ZIP -> ZipFile(archive).fileHeaders.forEach {
-                out += EntryInfo(it.fileName, it.uncompressedSize, it.isDirectory)
+            // Same library as extractZip for each kind, so names picked from this list match when extracting.
+            Format.ZIP -> ZipFile(archive).use { zf ->
+                if (zf.isEncrypted) zf.fileHeaders.forEach { out += EntryInfo(it.fileName, it.uncompressedSize, it.isDirectory) }
+                else openZip(archive).use { z -> z.entries.asSequence().forEach { out += EntryInfo(it.name, it.size, it.isDirectory) } }
             }
             Format.RAR -> if (isRar5(archive)) {
                 out += (rar5Reader ?: throw IOException(RAR5_UNSUPPORTED)).list(archive)
@@ -199,33 +203,45 @@ object ArchiveEngine {
         }
     }
 
+    private fun openZip(archive: File): CommonsZipFile = CommonsZipFile.builder().setFile(archive).get()
+
+    private fun isDiskFull(e: Throwable): Boolean =
+        generateSequence(e) { it.cause }.any { it.message.orEmpty().let { m -> "ENOSPC" in m || "No space left" in m } }
+
     private fun extractZip(archive: File, root: File, progress: Progress, password: CharArray?, accept: (String) -> Boolean) {
-        val zf = ZipFile(archive)
-        if (zf.isEncrypted) {
+        ZipFile(archive).use { zf ->
+            if (!zf.isEncrypted) return extractPlainZip(archive, root, progress, accept)
             if (password == null || password.isEmpty()) throw PasswordRequiredException(archive.name)
             zf.setPassword(password)
-            // Validate every name first, then let zip4j decrypt and write.
-            val wanted = zf.fileHeaders.filter { accept(it.fileName) }
-            wanted.forEach { safeTarget(root, it.fileName); progress.onFile(it.fileName) }
-            try {
-                wanted.forEach { zf.extractFile(it, root.path) }
-            } catch (e: ZipException) {
-                if (e.type == ZipException.Type.WRONG_PASSWORD) throw WrongPasswordException()
-                throw IOException(e.message, e)
-            }
-        } else {
-            ZipArchiveInputStream(BufferedInputStream(archive.inputStream())).use { s ->
-                var e: ArchiveEntry? = s.nextEntry
-                while (e != null) {
-                    if (!accept(e.name)) { e = s.nextEntry; continue }
-                    val target = safeTarget(root, e.name)
-                    progress.onFile(e.name)
-                    if (e.isDirectory) target.mkdirs() else {
-                        target.parentFile?.mkdirs()
-                        target.outputStream().buffered().use { s.copyTo(it) }
-                    }
-                    e = s.nextEntry
+            // Written by us rather than zf.extractFile, which would create symlinks stored in the archive.
+            for (h in zf.fileHeaders.filter { accept(it.fileName) }) {
+                val target = safeTarget(root, h.fileName)
+                progress.onFile(h.fileName)
+                if (h.isDirectory) { target.mkdirs(); continue }
+                target.parentFile?.mkdirs()
+                try {
+                    zf.getInputStream(h).use { i -> target.outputStream().buffered().use { i.copyTo(it) } }
+                } catch (e: IOException) {
+                    // ZipCrypto lets 1 in 256 wrong passwords through its check; the data then fails to unpack.
+                    val garbage = h.encryptionMethod == EncryptionMethod.ZIP_STANDARD && !isDiskFull(e)
+                    if (garbage || (e as? ZipException)?.type == ZipException.Type.WRONG_PASSWORD) throw WrongPasswordException()
+                    throw e
                 }
+            }
+        }
+    }
+
+    /** Reads through the central directory, like Windows and 7-Zip do, and checks every CRC. */
+    private fun extractPlainZip(archive: File, root: File, progress: Progress, accept: (String) -> Boolean) {
+        openZip(archive).use { z ->
+            for (e in z.entries.asSequence().filter { accept(it.name) }) {
+                val target = safeTarget(root, e.name)
+                progress.onFile(e.name)
+                if (e.isDirectory) { target.mkdirs(); continue }
+                target.parentFile?.mkdirs()
+                val crc = CRC32()
+                CheckedInputStream(z.getInputStream(e), crc).use { i -> target.outputStream().buffered().use { i.copyTo(it) } }
+                if (crc.value != e.crc) throw IOException("${e.name} is damaged (checksum mismatch)")
             }
         }
     }
@@ -264,7 +280,7 @@ object ArchiveEngine {
                 // Bad checksum: with a password this means it decrypted to garbage.
                 if (hasPw) throw WrongPasswordException() else throw IOException("Corrupt RAR data (CRC mismatch)")
             } catch (e: com.github.junrar.exception.RarException) {
-                if (hasPw) throw WrongPasswordException() else throw IOException(e.message ?: "RAR error", e)
+                if (hasPw && !isDiskFull(e)) throw WrongPasswordException() else throw IOException(e.message ?: "RAR error", e)
             }
         }
     }
@@ -294,7 +310,7 @@ object ArchiveEngine {
         } catch (e: IOException) {
             // With a password supplied, a decryption failure surfaces as a corrupt-stream / CRC error.
             if (e is PasswordRequiredException || e is WrongPasswordException) throw e
-            if (password != null && password.isNotEmpty() && !e.message.orEmpty().startsWith("Blocked unsafe")) throw WrongPasswordException()
+            if (password != null && password.isNotEmpty() && !isDiskFull(e) && !e.message.orEmpty().startsWith("Blocked unsafe")) throw WrongPasswordException()
             throw e
         }
     }
@@ -321,7 +337,9 @@ object ArchiveEngine {
                     walk(sources) { f, name ->
                         progress.onFile(name)
                         if (f.isDirectory) {
-                            z.putArchiveEntry(ZipArchiveEntry(f, "$name/")); z.closeArchiveEntry()
+                            // Stored with a known size of 0: otherwise a stray Zip64 field is left in the folder's header.
+                            z.putArchiveEntry(ZipArchiveEntry(f, "$name/").apply { method = ZipArchiveEntry.STORED; size = 0; crc = 0 })
+                            z.closeArchiveEntry()
                         } else {
                             z.putArchiveEntry(ZipArchiveEntry(f, name))
                             f.inputStream().use { it.copyTo(z) }; z.closeArchiveEntry()
@@ -357,6 +375,30 @@ object ArchiveEngine {
                     }
                 }
             }
+        }
+    }
+
+    /**
+     * [compress] + [verify] under a hidden temporary name, renamed to [dest] only once it is complete and
+     * checked. If anything fails, or the app is killed halfway, no broken archive is left under the real name.
+     */
+    fun createVerified(
+        sources: List<File>, dest: File, format: Format, progress: Progress = Progress {},
+        password: CharArray? = null, legacyZipCrypto: Boolean = false
+    ) {
+        val dir = dest.absoluteFile.parentFile!!
+        val hourAgo = System.currentTimeMillis() - 3_600_000
+        dir.listFiles()?.filter { it.isFile && it.name.startsWith(TMP_PREFIX) && it.lastModified() < hourAgo }?.forEach { it.delete() }
+        val tmp = File(dir, TMP_PREFIX + dest.name)
+        try {
+            compress(sources, tmp, format, progress, password, legacyZipCrypto)
+            try { verify(tmp, password, progress) } catch (e: IOException) {
+                throw IOException("The new archive failed its check (${e.message}), so it was deleted. Your files are untouched.", e)
+            }
+            if (!tmp.renameTo(dest)) throw IOException("Couldn't save ${dest.name}")
+        } catch (e: Throwable) {
+            tmp.delete()
+            throw e
         }
     }
 
@@ -427,6 +469,7 @@ object ArchiveEngine {
 
     private fun zipEncrypted(sources: List<File>, dest: File, password: CharArray, progress: Progress, legacy: Boolean) {
         dest.delete()
+        walk(sources) { _, _ -> } // zip4j silently skips folders it can't read; this throws instead
         // zip4j mutates the parameters it is given while adding a folder, which used to leak a path
         // prefix into later entries, so every source gets its own fresh ZipParameters.
         fun params() = ZipParameters().apply {
@@ -452,13 +495,14 @@ object ArchiveEngine {
     private fun walk(sources: List<File>, visit: (File, String) -> Unit) {
         fun rec(f: File, name: String) {
             visit(f, name)
-            if (f.isDirectory) f.listFiles()?.sortedBy { it.name }?.forEach { rec(it, "$name/${it.name}") }
+            if (f.isDirectory) (f.listFiles() ?: throw IOException("Can't read the folder ${f.name}")).sortedBy { it.name }.forEach { rec(it, "$name/${it.name}") }
         }
         sources.forEach { rec(it, it.name) }
     }
 
     internal fun safeTarget(root: File, entryName: String): File {
-        val t = File(root, entryName).canonicalFile
+        // Android's shared storage refuses these characters, which archives made on a Mac or Linux may contain.
+        val t = File(root, entryName.replace(Regex("[\"*:<>?|]"), "_")).canonicalFile
         if (t.path != root.path && !t.path.startsWith(root.path + File.separator))
             throw IOException("Blocked unsafe entry path: $entryName")
         return t

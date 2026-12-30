@@ -13,7 +13,6 @@ object LibArchiveRar5 : Rar5Reader {
     private inline fun <T> withArchive(file: File, block: (Long) -> T): T {
         val a = try {
             Archive.readNew().also {
-                Archive.readSupportFilterAll(it)
                 Archive.readSupportFormatRar5(it)
                 Archive.readOpenFileName(it, file.path.toByteArray(Charsets.UTF_8), 64 * 1024)
             }

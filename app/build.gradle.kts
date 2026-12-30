@@ -10,7 +10,7 @@ android {
 
     defaultConfig {
         applicationId = "app.eightzip"
-        minSdk = 24
+        minSdk = 26 // the archive libraries need java.nio.file (Android 8+)
         targetSdk = 35
         // CI passes the run number so every release has a higher versionCode.
         versionCode = (System.getenv("VERSION_CODE") ?: "1").toInt()
@@ -59,11 +59,15 @@ dependencies {
     implementation("org.apache.commons:commons-compress:1.27.1")
     implementation("org.tukaani:xz:1.10")
     // AES-256 encrypted zip read/write
-    implementation("net.lingala.zip4j:zip4j:2.11.5")
+    implementation("net.lingala.zip4j:zip4j:2.12.0")
     // RAR extraction (RAR 1-4; RAR5 is not supported by this library)
-    implementation("com.github.junrar:junrar:7.5.5")
+    implementation("com.github.junrar:junrar:7.5.10")
     // RAR5 reading via libarchive (native, Android only)
-    implementation("me.zhanghai.android.libarchive:library:1.1.4")
+    implementation("me.zhanghai.android.libarchive:library:1.1.7")
 
     testImplementation("junit:junit:4.13.2")
 }
+
+// libarchive 1.1.7 (needed for its RAR5 security fixes) declares compileSdk 37 but uses no new Android API,
+// so skip that check. Remove this when the Android Gradle plugin and compileSdk are next upgraded.
+tasks.matching { it.name.startsWith("check") && it.name.endsWith("AarMetadata") }.configureEach { enabled = false }

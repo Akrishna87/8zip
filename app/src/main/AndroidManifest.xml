@@ -1,13 +1,13 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
-    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
+    <!-- Android 8-10 (includes read access); newer versions use the all-files permission below -->
     <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="29" />
     <!-- File-manager style access to all files, like 7-Zip's browser -->
     <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
 
     <application
-        android:allowBackup="true"
+        android:allowBackup="false"
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher_round"
         android:label="8zip"
@@ -16,6 +16,7 @@
         <activity
             android:name=".MainActivity"
             android:exported="true"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden"
             android:theme="@style/Theme.EightZip.Starting">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
@@ -77,6 +78,12 @@
                 <data android:mimeType="application/octet-stream" />
             </intent-filter>
         </activity>
+
+        <!-- The widget's way in. Not exported, so other apps can't make 8zip extract a file on its own. -->
+        <activity-alias
+            android:name=".WidgetEntry"
+            android:exported="false"
+            android:targetActivity=".MainActivity" />
 
         <!-- Home-screen widget: newest archive in Downloads with one-tap Extract -->
         <receiver

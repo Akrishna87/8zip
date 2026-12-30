@@ -56,7 +56,6 @@ object Incoming {
 
     /** File managers hand over document ids that map straight onto a path we can read with all-files access. */
     private fun directPath(uri: Uri, root: File): File? = runCatching {
-        if (!DocumentsContract.isDocumentUri(null, uri) && uri.authority.isNullOrEmpty()) return null
         val id = DocumentsContract.getDocumentId(uri)
         when (uri.authority) {
             "com.android.externalstorage.documents" ->

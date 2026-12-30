@@ -590,3 +590,107 @@ class VerifyTest {
         }
     }
 }
+
+
+class AuditRegressionTest {
+    private fun fixture(): Pair<java.io.File, java.io.File> {
+        val tmp = Files.createTempDirectory("8zip-audit").toFile()
+        val folder = tmp.resolve("data").apply { mkdirs() }
+        folder.resolve("a.txt").writeText("some text ".repeat(200)); folder.resolve("empty").mkdirs()
+        return tmp to folder
+    }
+
+    private fun expectIOException(what: String, block: () -> Unit) {
+        try { block() } catch (e: java.io.IOException) { return }
+        org.junit.Assert.fail("$what: expected IOException")
+    }
+
+    /** Folders used to carry an empty Zip64 field that nothing needs and strict readers may reject. */
+    @Test
+    fun plainZipHasNoZip64FieldsInLocalHeaders() {
+        val (tmp, folder) = fixture()
+        val zip = tmp.resolve("x.zip"); ArchiveEngine.compress(listOf(folder), zip, Format.ZIP)
+        val b = java.nio.ByteBuffer.wrap(zip.readBytes()).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        net.lingala.zip4j.ZipFile(zip).use { z ->
+            for (h in z.fileHeaders) {
+                val at = h.offsetLocalHeader.toInt()
+                var p = at + 30 + b.getShort(at + 26)
+                val end = p + b.getShort(at + 28)
+                while (p < end) { assertTrue(h.fileName, b.getShort(p).toInt() != 0x0001); p += 4 + b.getShort(p + 2) }
+            }
+        }
+    }
+
+    @Test
+    fun failedCompressLeavesNothingBehind() {
+        val (tmp, folder) = fixture()
+        val out = tmp.resolve("out").apply { mkdirs() }
+        for (fmt in Format.values().filter { it.canCreate }) {
+            expectIOException(fmt.label) {
+                ArchiveEngine.createVerified(listOf(folder, tmp.resolve("vanished.txt").also { it.writeText("x") }), out.resolve("x.${fmt.ext}"), fmt,
+                    { name -> if (name == "vanished.txt") { tmp.resolve("vanished.txt").delete(); throw java.io.IOException("gone") } })
+            }
+            assertEquals(fmt.label, emptyList<String>(), out.list()!!.toList())
+        }
+        ArchiveEngine.createVerified(listOf(folder), out.resolve("ok.zip"), Format.ZIP)
+        assertEquals(listOf("ok.zip"), out.list()!!.toList())
+    }
+
+    @Test
+    fun damagedZipIsReportedWhenExtracting() {
+        val (tmp, _) = fixture()
+        val zip = tmp.resolve("stored.zip")
+        java.util.zip.ZipOutputStream(zip.outputStream()).use { z ->
+            val data = "PAYLOAD-PAYLOAD".toByteArray()
+            z.putNextEntry(java.util.zip.ZipEntry("f.txt").apply {
+                method = java.util.zip.ZipEntry.STORED; size = data.size.toLong(); crc = java.util.zip.CRC32().apply { update(data) }.value
+            })
+            z.write(data); z.closeEntry()
+        }
+        zip.writeBytes(String(zip.readBytes(), Charsets.ISO_8859_1).replace("PAYLOAD-", "PAYL0AD-").toByteArray(Charsets.ISO_8859_1))
+        expectIOException("damaged") { ArchiveEngine.extract(zip, tmp.resolve("o")) }
+    }
+
+    @Test
+    fun symlinksInAnEncryptedZipAreNotCreated() {
+        val (tmp, _) = fixture()
+        val outside = tmp.resolve("outside.txt")
+        val zip = tmp.resolve("evil.zip"); val pw = "pw".toCharArray()
+        net.lingala.zip4j.ZipFile(zip, pw).use { z ->
+            z.addStream(outside.path.byteInputStream(), net.lingala.zip4j.model.ZipParameters().apply {
+                fileNameInZip = "link"; isEncryptFiles = true; encryptionMethod = net.lingala.zip4j.model.enums.EncryptionMethod.AES
+            })
+        }
+        // Mark the entry as a unix symlink in the central directory.
+        val b = zip.readBytes(); val cd = String(b, Charsets.ISO_8859_1).lastIndexOf("PK\u0001\u0002")
+        b[cd + 5] = 3; b[cd + 40] = 0xFF.toByte(); b[cd + 41] = 0xA1.toByte(); zip.writeBytes(b)
+        val out = tmp.resolve("o"); ArchiveEngine.extract(zip, out, password = pw)
+        assertTrue(!Files.isSymbolicLink(out.resolve("link").toPath()))
+        assertTrue(!outside.exists())
+    }
+
+    @Test
+    fun namesAndroidRefusesAreReplaced() {
+        val (tmp, _) = fixture()
+        val zip = tmp.resolve("mac.zip")
+        java.util.zip.ZipOutputStream(zip.outputStream()).use { z ->
+            z.putNextEntry(java.util.zip.ZipEntry("Shot 10:30?.txt")); z.write("hi".toByteArray()); z.closeEntry()
+        }
+        val out = tmp.resolve("o"); ArchiveEngine.extract(zip, out)
+        assertEquals("hi", out.resolve("Shot 10_30_.txt").readText())
+    }
+
+    /** Names picked from the list must be the ones extraction looks for, also without the UTF-8 flag. */
+    @Test
+    fun partialExtractWorksForUnflaggedNames() {
+        val (tmp, _) = fixture()
+        val zip = tmp.resolve("mac.zip")
+        org.apache.commons.compress.archivers.zip.ZipArchiveOutputStream(zip).use { z ->
+            z.setUseLanguageEncodingFlag(false)
+            z.putArchiveEntry(org.apache.commons.compress.archivers.zip.ZipArchiveEntry("café.txt")); z.write("hi".toByteArray()); z.closeArchiveEntry()
+        }
+        val name = ArchiveEngine.list(zip).single().name
+        val out = tmp.resolve("o"); ArchiveEngine.extract(zip, out, only = listOf(name))
+        assertEquals("hi", out.resolve(name).readText())
+    }
+}

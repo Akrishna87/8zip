@@ -10,8 +10,8 @@ A 7-Zip-style file manager and archiver for Android (Kotlin + Jetpack Compose).
 - **Open from other apps:** "Open with 8zip" for `content://` and `file://` links (browsers, mail, chat, file managers) and "Share to 8zip" for one or several archives. Files are read in place when possible, otherwise copied to a temporary cache (extracted into `Download`, then the copy is removed). Archives with useless names (`download.bin`) are recognised from their contents
 - **Home-screen widget:** shows the newest archive in Downloads (name, size, age) with a one-tap Extract button, a refresh button, and an "extracted" marker; updates every 30 min and whenever you leave the app. Ignores installers, hidden/empty files and partial downloads
 - **Icon shortcuts:** long-press the app icon for Downloads, Trash and Compress (opens in selection mode)
-- **Laptop compatibility:** zip is the default and opens natively everywhere. Password zips are AES-256 (needs 7-Zip/WinRAR/Keka) or, with "Compatible mode", ZipCrypto (opens in Windows Explorer/macOS, weaker). 7z needs 7-Zip/Keka/p7zip. Output is verified against 7-Zip, Info-ZIP unzip, libarchive, py7zr and Python's zipfile
-- **Self-check:** every archive 8zip creates is re-read and its checksums verified straight away; a damaged one is deleted and reported rather than handed over
+- **Laptop compatibility:** zip is the default and opens natively everywhere. Password zips use ZipCrypto (opens in Windows Explorer/macOS, weaker) or, with "Stronger encryption", AES-256 (needs 7-Zip/WinRAR/Keka). 7z needs 7-Zip/Keka/p7zip. Output is verified against 7-Zip, Info-ZIP unzip, libarchive, py7zr and Python's zipfile
+- **Self-check:** every archive is written under a hidden temporary name, re-read with its checksums verified, and only then given its real name; a damaged or half-written one is never left in your folder
 - Adaptive app icon (with Android 13 themed-icon support) and a splash screen
 - **Trash:** deleting moves items to a hidden `.8zip-trash` folder (instant, same volume). Open the Trash chip to restore (never overwrites; recreates missing folders), delete forever, or empty it. Items are purged after 30 days. "Delete permanently instead" skips it
 - **Delete originals (opt-in):** tick "Delete originals afterwards" when compressing (only after the archive is re-read and verified to hold every file; originals go to the Trash), or turn on "Delete archive after extracting" in the sort/view menu (only after a fully successful, non-partial extract; the archive goes to the Trash)
@@ -28,7 +28,7 @@ Built on Apache Commons Compress, XZ for Java and zip4j and junrar and libarchiv
 ```bash
 gradle :app:testDebugUnitTest :app:assembleDebug
 ```
-Requires JDK 17 and the Android SDK (compileSdk 35).
+Requires JDK 17 and the Android SDK (compileSdk 35). Runs on Android 8 and later.
 
 ### Releases
 CI runs the tests on every push; pushes to `main` also build a **signed** release APK and publish it as a GitHub Release:

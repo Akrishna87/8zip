@@ -6,7 +6,6 @@ import android.appwidget.AppWidgetProvider
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
-import android.os.Build
 import android.os.Environment
 import android.text.format.DateUtils
 import android.text.format.Formatter
@@ -29,6 +28,8 @@ class LatestDownloadWidget : AppWidgetProvider() {
     }
 
     companion object {
+        /** Non-exported alias of MainActivity: proves an intent came from our own widget. */
+        const val ENTRY = "app.eightzip.WidgetEntry"
         const val ACTION_REFRESH = "app.eightzip.action.REFRESH_WIDGET"
         const val ACTION_EXTRACT_LATEST = "app.eightzip.action.EXTRACT_LATEST"
         const val ACTION_OPEN_LATEST = "app.eightzip.action.OPEN_LATEST"
@@ -41,12 +42,12 @@ class LatestDownloadWidget : AppWidgetProvider() {
 
         private fun update(context: Context, manager: AppWidgetManager, id: Int) {
             val views = RemoteViews(context.packageName, R.layout.widget_latest)
-            val allowed = Build.VERSION.SDK_INT < Build.VERSION_CODES.R || Environment.isExternalStorageManager()
+            val allowed = hasAllFilesAccess(context)
             val latest = if (allowed) LatestDownload.find(File(Environment.getExternalStorageDirectory(), "Download")) else null
 
             val immutable = PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
             fun launch(action: String, code: Int, file: File?): PendingIntent {
-                val i = Intent(context, MainActivity::class.java).setAction(action)
+                val i = Intent(action).setClassName(context, ENTRY)
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
                 if (file != null) i.putExtra("path", file.path)
                 return PendingIntent.getActivity(context, id * 10 + code, i, immutable)

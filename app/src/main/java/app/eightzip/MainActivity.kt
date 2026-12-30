@@ -1,7 +1,10 @@
 package app.eightzip
 
+import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -62,7 +65,9 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         ArchiveEngine.rar5Reader = LibArchiveRar5
-        setContent { EightZipTheme { EightZipApp(this, intent) } }
+        // The launch intent is acted on once, not again each time Android recreates the screen.
+        val launch = intent.takeIf { savedInstanceState == null }
+        setContent { EightZipTheme { EightZipApp(this, launch) } }
     }
 }
 
@@ -77,8 +82,9 @@ enum class SortBy(val label: String) { NAME("Name"), SIZE("Size"), DATE("Date mo
 private val dateFmt = SimpleDateFormat("d MMM yyyy", Locale.getDefault())
 private val ARCHIVE_SUFFIXES = listOf(".tar.gz", ".tgz", ".7z", ".zip", ".tar", ".rar", ".jar", ".apk")
 
-private fun hasAllFilesAccess(): Boolean =
-    Build.VERSION.SDK_INT < Build.VERSION_CODES.R || Environment.isExternalStorageManager()
+internal fun hasAllFilesAccess(ctx: Context): Boolean =
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) Environment.isExternalStorageManager()
+    else ctx.checkSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
 
 private fun humanSize(b: Long): String = when {
     b < 1024 -> "$b B"
@@ -122,7 +128,7 @@ fun EightZipApp(activity: ComponentActivity, launchIntent: Intent?) {
     val snack = remember { SnackbarHostState() }
     val root = remember { Environment.getExternalStorageDirectory() }
 
-    var allowed by remember { mutableStateOf(hasAllFilesAccess()) }
+    var allowed by remember { mutableStateOf(hasAllFilesAccess(activity)) }
     var dir by remember { mutableStateOf(root) }
     var files by remember { mutableStateOf(emptyList<File>()) }
     var selected by remember { mutableStateOf(setOf<File>()) }
@@ -154,7 +160,7 @@ fun EightZipApp(activity: ComponentActivity, launchIntent: Intent?) {
 
     // Re-check the all-files permission whenever we come back from the settings screen.
     DisposableEffect(Unit) {
-        val obs = LifecycleEventObserver { _, e -> if (e == Lifecycle.Event.ON_RESUME) allowed = hasAllFilesAccess() }
+        val obs = LifecycleEventObserver { _, e -> if (e == Lifecycle.Event.ON_RESUME) allowed = hasAllFilesAccess(activity) }
         activity.lifecycle.addObserver(obs)
         onDispose { activity.lifecycle.removeObserver(obs) }
     }
@@ -170,13 +176,14 @@ fun EightZipApp(activity: ComponentActivity, launchIntent: Intent?) {
     }
 
     val visible = remember(files, sortBy, ascending, showHidden, query) {
-        val cmp: Comparator<File> = when (sortBy) {
-            SortBy.NAME -> compareBy<File> { it.name.lowercase() }
-            SortBy.SIZE -> compareBy<File> { if (it.isDirectory) -1L else it.length() }
-            SortBy.DATE -> compareBy<File> { it.lastModified() }
+        // Read sizes and dates once: a file changing in the middle of a sort can crash it.
+        val dirs = files.filter { it.isDirectory }.toSet()
+        val key = files.associateWith { f ->
+            when (sortBy) { SortBy.SIZE -> if (f in dirs) -1L else f.length(); SortBy.DATE -> f.lastModified(); SortBy.NAME -> 0L }
         }
+        val cmp: Comparator<File> = if (sortBy == SortBy.NAME) compareBy { it.name.lowercase() } else compareBy { key.getValue(it) }
         files.filter { it.name != ".8zip-trash" && (showHidden || !it.name.startsWith(".")) && it.name.contains(query, ignoreCase = true) }
-            .sortedWith(compareBy<File> { !it.isDirectory }.then(if (ascending) cmp else cmp.reversed()))
+            .sortedWith(compareBy<File> { it !in dirs }.then(if (ascending) cmp else cmp.reversed()))
     }
 
     fun toast(msg: String) { scope.launch { snack.showSnackbar(msg) } }
@@ -184,6 +191,7 @@ fun EightZipApp(activity: ComponentActivity, launchIntent: Intent?) {
     fun loadTrash() = scope.launch { trashItems = withContext(Dispatchers.IO) { trash.list() } }
     fun openTrash() { trashing = true; trashSel = emptySet(); loadTrash() }
     fun trashAction(label: String, done: String, work: () -> Unit) = scope.launch {
+        if (busy != null) return@launch
         busy = label; busyFile = ""
         val err = withContext(Dispatchers.IO) { runCatching(work).exceptionOrNull() }
         busy = null
@@ -193,15 +201,18 @@ fun EightZipApp(activity: ComponentActivity, launchIntent: Intent?) {
         toast(err?.let { "Failed: ${it.message}" } ?: done)
     }
 
-    fun run(label: String, done: String, work: (Progress) -> Unit) = scope.launch {
+    fun run(label: String, done: () -> String, work: (Progress) -> Unit) = scope.launch {
+        if (busy != null) return@launch
         busy = label; busyFile = ""
         val err = withContext(Dispatchers.IO) { runCatching { work(Progress { busyFile = it }) }.exceptionOrNull() }
         busy = null
         refresh()
-        if (err == null) { clearSelection(); toast(done) } else toast("Failed: ${err.message}")
+        if (err == null) { clearSelection(); toast(done()) } else toast("Failed: ${err.message}")
     }
 
     fun doExtract(archives: List<File>, password: CharArray?, only: List<String>? = null) = scope.launch {
+        if (busy != null) return@launch
+        var finished = 0 // so a password retry doesn't extract the earlier archives again
         busy = "Extracting"; busyFile = ""
         var deleted = 0
         var toDownload = false
@@ -219,6 +230,7 @@ fun EightZipApp(activity: ComponentActivity, launchIntent: Intent?) {
                         if (temp) it.delete()                                          // our own copy: just tidy up
                         else if (deleteAfterExtract) { trash.moveToTrash(it); deleted++ } // the user's file: to the Trash
                     }
+                    finished++
                 }
             }.exceptionOrNull()
         }
@@ -235,8 +247,8 @@ fun EightZipApp(activity: ComponentActivity, launchIntent: Intent?) {
                     else -> "Extracted ${archives.size} archives${if (toDownload) " to Download" else ""}$gone"
                 })
             }
-            is PasswordRequiredException -> pwPrompt = PwRequest(archives, false, only)
-            is WrongPasswordException -> pwPrompt = PwRequest(archives, true, only)
+            is PasswordRequiredException -> pwPrompt = PwRequest(archives.drop(finished), false, only)
+            is WrongPasswordException -> pwPrompt = PwRequest(archives.drop(finished), true, only)
             else -> toast("Failed: ${err.message}")
         }
     }
@@ -256,11 +268,12 @@ fun EightZipApp(activity: ComponentActivity, launchIntent: Intent?) {
             "app.eightzip.action.TRASH" -> { openTrash(); return@LaunchedEffect }
             "app.eightzip.action.SELECT" -> { selectMode = true; return@LaunchedEffect }
             LatestDownloadWidget.ACTION_EXTRACT_LATEST, LatestDownloadWidget.ACTION_OPEN_LATEST -> {
-                val f = inc?.getStringExtra("path")?.let(::File)
+                if (inc?.component?.className != LatestDownloadWidget.ENTRY) return@LaunchedEffect // sent by another app
+                val f = inc.getStringExtra("path")?.let(::File)
                 dir = File(root, "Download").takeIf { it.isDirectory } ?: root
                 when {
                     f == null || !f.isFile -> toast("That archive is no longer in Downloads")
-                    !hasAllFilesAccess() -> Unit // the permission screen is showing; tap the widget again after allowing
+                    !hasAllFilesAccess(activity) -> Unit // the permission screen is showing; tap the widget again after allowing
                     inc.action == LatestDownloadWidget.ACTION_EXTRACT_LATEST -> doExtract(listOf(f), null)
                     else -> openArchive(f)
                 }
@@ -291,7 +304,7 @@ fun EightZipApp(activity: ComponentActivity, launchIntent: Intent?) {
             viewing != null -> if (viewSelectMode || viewSelected.isNotEmpty()) { viewSelected = emptySet(); viewSelectMode = false } else viewing = null
             inSelection -> clearSelection()
             searching -> { searching = false; query = "" }
-            else -> dir.parentFile?.let { dir = it }
+            else -> dir = dir.parentFile?.takeIf { it.canRead() } ?: root // e.g. above an SD card there is nothing to show
         }
     }
 
@@ -443,7 +456,11 @@ fun EightZipApp(activity: ComponentActivity, launchIntent: Intent?) {
                     Text("8zip needs all-files access to browse, compress and extract your files.")
                     Button(onClick = {
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                            activity.startActivity(Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:${activity.packageName}")))
+                            try {
+                                activity.startActivity(Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:${activity.packageName}")))
+                            } catch (e: ActivityNotFoundException) { // some phones only have the list of all apps
+                                activity.startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
+                            }
                         } else activity.requestPermissions(arrayOf(android.Manifest.permission.WRITE_EXTERNAL_STORAGE), 1)
                     }) { Text("Open settings") }
                 }
@@ -601,14 +618,9 @@ fun EightZipApp(activity: ComponentActivity, launchIntent: Intent?) {
         CompressDialog(defaultName, onDismiss = { showCompress = false }) { name, fmt, password, deleteOriginals, legacyZip ->
             showCompress = false
             val dest = uniqueFile(dir, name.ifBlank { defaultName }, ".${fmt.ext}")
-            run("Compressing", "Created ${dest.name} (${humanSize(dest.length().coerceAtLeast(0))}, checked ✓)" + if (deleteOriginals) " and moved the originals to Trash" else "") { p ->
-                ArchiveEngine.compress(src, dest, fmt, p, password, legacyZip)
-                // Re-read the new archive right away: a damaged one is deleted and reported, never handed over.
-                busyFile = "Checking the archive…"
-                try { ArchiveEngine.verify(dest, password, p) } catch (e: java.io.IOException) {
-                    dest.delete()
-                    throw java.io.IOException("The new archive failed its check (${e.message}), so it was deleted. Your files are untouched.")
-                }
+            run("Compressing", { "Created ${dest.name} (${humanSize(dest.length())}, checked ✓)" + if (deleteOriginals) " and moved the originals to Trash" else "" }) { p ->
+                ArchiveEngine.createVerified(src, dest, fmt, p, password, legacyZip)
+                MediaScannerConnection.scanFile(activity.applicationContext, arrayOf(dest.path), null, null) // so a laptop sees it over USB
                 if (deleteOriginals) ArchiveEngine.deleteSourcesAfterCompress(src, dest) { trash.moveToTrash(it) }
             }
         }
@@ -647,14 +659,14 @@ fun EightZipApp(activity: ComponentActivity, launchIntent: Intent?) {
                     )
                     TextButton({
                         confirmDelete = false
-                        run("Deleting", "Permanently deleted $label") { p -> victims.forEach { p.onFile(it.name); ArchiveEngine.deleteTree(it) } }
+                        run("Deleting", { "Permanently deleted $label" }) { p -> victims.forEach { p.onFile(it.name); ArchiveEngine.deleteTree(it) } }
                     }) { Text("Delete permanently instead", color = MaterialTheme.colorScheme.error) }
                 }
             },
             confirmButton = {
                 TextButton({
                     confirmDelete = false
-                    run("Moving to Trash", "Moved $label to Trash") { p -> victims.forEach { p.onFile(it.name); trash.moveToTrash(it) } }
+                    run("Moving to Trash", { "Moved $label to Trash" }) { p -> victims.forEach { p.onFile(it.name); trash.moveToTrash(it) } }
                 }) { Text("Move to Trash") }
             },
             dismissButton = { TextButton({ confirmDelete = false }) { Text("Cancel") } }
